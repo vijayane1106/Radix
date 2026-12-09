@@ -1,0 +1,294 @@
+name: Build Standalone Single-File HTML
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_name:
+        description: 'Page Title / App Name'
+        required: true
+        default: 'MyWebApp'
+      output_filename:
+        description: 'Output Standalone HTML Filename (ending with -standalone.html)'
+        required: true
+        default: 'my-web-app-standalone.html'
+      zip_path:
+        description: 'Path to cleaned source ZIP inside repository'
+        required: true
+        default: 'input_source.zip'
+      inject_network_guard:
+        description: 'Embed runtime internet permission guard script (true/false)'
+        required: true
+        default: 'false'
+      detected_domains:
+        description: 'Comma-separated external domains detected in ZIP'
+        required: false
+        default: ''
+      connectivity_mode:
+        description: 'offline-only, online-required, or both-capable'
+        required: true
+        default: 'offline-only'
+
+permissions:
+  contents: read
+
+jobs:
+  build-standalone-html:
+    name: Bundle Self-Contained Single HTML File
+    runs-on: ubuntu-latest
+    env:
+      CI: 'false'
+      NODE_OPTIONS: '--max_old_space_size=4096'
+
+    steps:
+      - name: 1. Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: 2. Extract Source ZIP & Flatten Single Nested Folder
+        id: prepare
+        shell: bash
+        run: |
+          set -euo pipefail
+          RAW_TITLE="${{ inputs.app_name }}"
+          SAFE_TITLE="$(echo "$RAW_TITLE" | sed 's/[\\/:*?"<>|]//g; s/  */ /g; s/^ *//; s/ *$//')"
+          if [ -z "$SAFE_TITLE" ]; then SAFE_TITLE="MyWebApp"; fi
+
+          RAW_FILE="${{ inputs.output_filename }}"
+          SLUG="$(echo "$RAW_FILE" | tr '[:upper:]' '[:lower:]' | sed 's/\.html$//; s/-standalone$//; s/[^a-z0-9-]/-/g; s/--*/-/g; s/^-*//; s/-*$//')"
+          if [ -z "$SLUG" ]; then SLUG="my-web-app"; fi
+          OUT_FILE="${SLUG}-standalone.html"
+
+          echo "APP_TITLE=$SAFE_TITLE" >> "$GITHUB_ENV"
+          echo "APP_SLUG=$SLUG" >> "$GITHUB_ENV"
+          echo "OUT_FILE=$OUT_FILE" >> "$GITHUB_ENV"
+          echo "GUARD_ENABLED=${{ inputs.inject_network_guard }}" >> "$GITHUB_ENV"
+          echo "DETECTED_DOMAINS=${{ inputs.detected_domains }}" >> "$GITHUB_ENV"
+          echo "CONN_MODE=${{ inputs.connectivity_mode }}" >> "$GITHUB_ENV"
+
+          ZIP_FILE="${{ inputs.zip_path }}"
+          if [ ! -f "$ZIP_FILE" ]; then
+            echo "Source ZIP missing at $ZIP_FILE"
+            exit 1
+          fi
+
+          rm -rf work_src && mkdir -p work_src
+          unzip -q -o "$ZIP_FILE" -d work_src
+          find work_src -type d -name "__MACOSX" -exec rm -rf {} + 2>/dev/null || true
+
+          CUSTOM_ICON=""
+          if [ -f "work_src/__zip2apk_custom_icon.png" ]; then
+            cp "work_src/__zip2apk_custom_icon.png" custom_favicon.png
+            rm -f "work_src/__zip2apk_custom_icon.png"
+            CUSTOM_ICON="$(pwd)/custom_favicon.png"
+          elif [ -f "work_src/__zip2apk_custom_icon.ico" ]; then
+            cp "work_src/__zip2apk_custom_icon.ico" custom_favicon.ico
+            rm -f "work_src/__zip2apk_custom_icon.ico"
+            CUSTOM_ICON="$(pwd)/custom_favicon.ico"
+          fi
+          echo "CUSTOM_ICON=$CUSTOM_ICON" >> "$GITHUB_ENV"
+
+          # Auto-flatten single nested root folder (up to 3 levels)
+          for _ in 1 2 3; do
+            mapfile -t TOP_ITEMS < <(find work_src -mindepth 1 -maxdepth 1)
+            if [ "${#TOP_ITEMS[@]}" -eq 1 ] && [ -d "${TOP_ITEMS[0]}" ]; then
+              NESTED="${TOP_ITEMS[0]}"
+              shopt -s dotglob
+              mv "$NESTED"/* work_src/ 2>/dev/null || true
+              shopt -u dotglob
+              rmdir "$NESTED" 2>/dev/null || rm -rf "$NESTED"
+            else
+              break
+            fi
+          done
+
+      - name: 3. Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: 4. Build Web App (Patch BrowserRouter & Relative Base)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f "work_src/package.json" ]; then
+            pushd work_src >/dev/null
+
+            # Patch BrowserRouter -> HashRouter so standalone file:// HTML routing works cleanly
+            node - <<'ROUTER_EOF'
+          const fs = require('fs');
+          const path = require('path');
+          function walk(dir) {
+            for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+              if (ent.name === 'node_modules' || ent.name === '.git' || ent.name === 'dist') continue;
+              const full = path.join(dir, ent.name);
+              if (ent.isDirectory()) {
+                walk(full);
+              } else if (/\.(js|jsx|ts|tsx|mjs)$/i.test(ent.name)) {
+                const raw = fs.readFileSync(full, 'utf8');
+                if (raw.includes('BrowserRouter')) {
+                  const patched = raw.replace(/\bBrowserRouter\b/g, 'HashRouter');
+                  fs.writeFileSync(full, patched, 'utf8');
+                }
+              }
+            }
+          }
+          walk('.');
+          ROUTER_EOF
+
+            # Safely ensure relative base in Vite config if present
+            node - <<'VITE_EOF'
+          const fs = require('fs');
+          for (const cfg of ['vite.config.ts', 'vite.config.js', 'vite.config.mjs']) {
+            if (!fs.existsSync(cfg)) continue;
+            let txt = fs.readFileSync(cfg, 'utf8');
+            if (!txt.includes("base:")) {
+              txt = txt.replace(/defineConfig\s*\(\s*\{/, "defineConfig({\n  base: './',");
+              fs.writeFileSync(cfg, txt, 'utf8');
+            }
+          }
+          VITE_EOF
+
+            npm install --legacy-peer-deps --no-audit --no-fund
+            HAS_BUILD="$(node -e "const p=JSON.parse(require('fs').readFileSync('package.json','utf8')); console.log(p.scripts && p.scripts.build ? '1' : '0')")"
+            if [ "$HAS_BUILD" = "1" ]; then
+              IS_ANGULAR="$(node -e "const p=JSON.parse(require('fs').readFileSync('package.json','utf8')); const d={...(p.dependencies||{}),...(p.devDependencies||{})}; console.log(d['@angular/cli'] ? '1' : '0')")"
+              IS_VITE="$(node -e "const p=JSON.parse(require('fs').readFileSync('package.json','utf8')); const d={...(p.dependencies||{}),...(p.devDependencies||{})}; console.log(d['vite'] ? '1' : '0')")"
+              if [ "$IS_ANGULAR" = "1" ]; then
+                npx ng build --base-href=./ || npm run build || true
+              elif [ "$IS_VITE" = "1" ]; then
+                npx vite build --base=./ || npm run build || true
+              else
+                npm run build || true
+              fi
+            fi
+            popd >/dev/null
+          fi
+
+      - name: 5. Bundle Single Self-Contained HTML File & Network Guard
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf dist_html && mkdir -p dist_html
+          node - <<'BUNDLE_EOF'
+          const fs = require('fs');
+          const path = require('path');
+
+          function findIndexHtml(roots) {
+            for (const root of roots) {
+              if (!fs.existsSync(root)) continue;
+              const queue = [root];
+              while (queue.length > 0) {
+                const cur = queue.shift();
+                for (const ent of fs.readdirSync(cur, { withFileTypes: true })) {
+                  if (ent.name === 'node_modules' || ent.name === '.git') continue;
+                  const full = path.join(cur, ent.name);
+                  if (ent.isFile() && ent.name.toLowerCase() === 'index.html') {
+                    return cur;
+                  }
+                  if (ent.isDirectory()) queue.push(full);
+                }
+              }
+            }
+            return null;
+          }
+
+          const webRoot =
+            findIndexHtml(['work_src/dist', 'work_src/build', 'work_src/out']) ||
+            findIndexHtml(['work_src']);
+
+          if (!webRoot) {
+            throw new Error('Could not locate compiled index.html in dist/, build/, or work_src.');
+          }
+
+          const mimeMap = {
+            '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+            '.gif': 'image/gif', '.webp': 'image/webp', '.svg': 'image/svg+xml',
+            '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.woff': 'font/woff',
+            '.ttf': 'font/ttf', '.otf': 'font/otf', '.mp3': 'audio/mpeg',
+            '.wav': 'audio/wav', '.mp4': 'video/mp4', '.json': 'application/json'
+          };
+
+          function toDataUri(filePath) {
+            const ext = path.extname(filePath).toLowerCase();
+            const mime = mimeMap[ext] || 'application/octet-stream';
+            const b64 = fs.readFileSync(filePath).toString('base64');
+            return `data:${mime};base64,${b64}`;
+          }
+
+          function resolveAsset(baseDir, ref) {
+            const clean = ref.split('#')[0].split('?')[0].replace(/^\//, '');
+            const candidate = ref.startsWith('/')
+              ? path.join(webRoot, clean)
+              : path.resolve(baseDir, clean);
+            return fs.existsSync(candidate) && fs.statSync(candidate).isFile() ? candidate : null;
+          }
+
+          function inlineCssUrls(css, cssDir) {
+            return css.replace(/url\(\s*(['"]?)([^)'"]+)\1\s*\)/gi, (full, q, ref) => {
+              const trimmed = (ref || '').trim();
+              if (!trimmed || /^(https?:|data:|blob:|#|\/\/)/i.test(trimmed)) return full;
+              const resolved = resolveAsset(cssDir, trimmed);
+              return resolved ? `url("${toDataUri(resolved)}")` : full;
+            });
+          }
+
+          let html = fs.readFileSync(path.join(webRoot, 'index.html'), 'utf8');
+
+          // Inline stylesheets
+          html = html.replace(/<link\b[^>]*rel=["'][^"']*stylesheet[^"']*["'][^>]*>/gi, (tag) => {
+            const m = tag.match(/\bhref=["']([^"']+)["']/i);
+            const href = m && m[1];
+            if (!href || /^(https?:|data:|blob:|\/\/)/i.test(href)) return tag;
+            const resolved = resolveAsset(webRoot, href);
+            if (!resolved) return tag;
+            const rawCss = fs.readFileSync(resolved, 'utf8');
+            return `<style>\n${inlineCssUrls(rawCss, path.dirname(resolved))}\n</style>`;
+          });
+
+          // Inline scripts
+          html = html.replace(/<script\b([^>]*)\bsrc=["']([^"']+)["']([^>]*)>\s*<\/script>/gi, (full, b, src, a) => {
+            if (!src || /^(https?:|data:|blob:|\/\/)/i.test(src)) return full;
+            const resolved = resolveAsset(webRoot, src);
+            if (!resolved) return full;
+            const js = fs.readFileSync(resolved, 'utf8').replace(/<\/script/gi, '<\\/script');
+            const attrs = (b + ' ' + a).replace(/\s+/g, ' ').trim();
+            return `<script${attrs ? ' ' + attrs : ''}>\n${js}\n</script>`;
+          });
+
+          // Inline local src/href binary assets
+          html = html.replace(/(<(?:img|source|video|audio|link)\b[^>]*?\b(?:src|href)=["'])([^"']+)(["'][^>]*>)/gi, (full, pre, ref, suf) => {
+            if (!ref || /^(https?:|data:|blob:|#|\/\/|mailto:|tel:)/i.test(ref)) return full;
+            const resolved = resolveAsset(webRoot, ref);
+            return resolved ? `${pre}${toDataUri(resolved)}${suf}` : full;
+          });
+
+          html = html.replace(/<base\b[^>]*>/gi, '');
+          const safeTitle = (process.env.APP_TITLE || 'MyWebApp')
+            .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+          if (/<title\b[^>]*>[\s\S]*?<\/title>/i.test(html)) {
+            html = html.replace(/<title\b[^>]*>[\s\S]*?<\/title>/i, `<title>${safeTitle}</title>`);
+          }
+
+          if (process.env.CUSTOM_ICON && fs.existsSync(process.env.CUSTOM_ICON)) {
+            const iconTag = `<link rel="icon" href="${toDataUri(process.env.CUSTOM_ICON)}">`;
+            html = html.replace(/<link\b[^>]*rel=["'][^"']*icon[^"']*["'][^>]*>/gi, '');
+            html = html.replace(/<\/head>/i, `  ${iconTag}\n</head>`);
+          }
+
+          if (process.env.GUARD_ENABLED === 'true') {
+            const domains = process.env.DETECTED_DOMAINS || 'external APIs / CDNs';
+            const defaultAllow = process.env.CONN_MODE === 'online-required' ? 'true' : 'false';
+            const guard = `<script id="zip2app-network-guard">(function(){var K='zip2app_net_permission',A=${defaultAllow};try{var s=sessionStorage.getItem(K);if(s==='allow')A=true;if(s==='offline')A=false;}catch(e){}var oF=window.fetch?window.fetch.bind(window):null,OX=window.XMLHttpRequest,OW=window.WebSocket,OE=window.EventSource;function ex(u){if(!u)return false;var s=String(u).trim();if(/^(data:|blob:|about:|file:)/i.test(s))return false;return /^(https?:|wss?:)/i.test(s);}if(oF)window.fetch=function(i,n){var u=typeof i==='string'?i:(i&&i.url?i.url:'');if(!A&&ex(u))return Promise.reject(new Error('Offline Guard blocked '+u));return oF(i,n);};if(OX&&OX.prototype&&OX.prototype.open){var oo=OX.prototype.open;OX.prototype.open=function(m,u){if(!A&&ex(u))throw new Error('Offline Guard blocked '+u);return oo.apply(this,arguments);};}if(OW)window.WebSocket=function(u,p){if(!A&&ex(u))throw new Error('Offline Guard blocked '+u);return p?new OW(u,p):new OW(u);};if(OE)window.EventSource=function(u,c){if(!A&&ex(u))throw new Error('Offline Guard blocked '+u);return c?new OE(u,c):new OE(u);};function ui(){if(!document.body||document.getElementById('zip2app-guard-bar'))return;var b=document.createElement('div');b.id='zip2app-guard-bar';b.style.cssText='position:fixed;bottom:14px;right:14px;z-index:2147483647;background:#0f172a;color:#f8fafc;border:2px solid #14b8a6;border-radius:12px;padding:12px 14px;font-family:system-ui,sans-serif;font-size:12px;max-width:340px;';b.innerHTML='<div style="font-weight:800;margin-bottom:4px;color:#5eead4;">Internet Access Guard</div><div id="zip2app-guard-status" style="color:#e2e8f0;margin-bottom:8px;"></div><div style="display:flex;gap:8px;"><button id="zip2app-allow-btn" style="background:#0d9488;color:#fff;border:none;border-radius:8px;padding:6px 10px;font-weight:700;cursor:pointer;">Allow Internet</button><button id="zip2app-offline-btn" style="background:#334155;color:#f8fafc;border:none;border-radius:8px;padding:6px 10px;font-weight:700;cursor:pointer;">Stay Offline</button></div>';document.body.appendChild(b);function sy(){document.getElementById('zip2app-guard-status').textContent=A?'Online Mode active ('+domains+' allowed).':'Offline Mode active (external requests paused).';}sy();document.getElementById('zip2app-allow-btn').onclick=function(){A=true;try{sessionStorage.setItem(K,'allow');}catch(e){}sy();};document.getElementById('zip2app-offline-btn').onclick=function(){A=false;try{sessionStorage.setItem(K,'offline');}catch(e){}sy();};}if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',ui);else ui();})();</script>`;
+            html = /<\/body>/i.test(html) ? html.replace(/<\/body>/i, guard + '\n</body>') : html + '\n' + guard;
+          }
+
+          const outPath = path.join('dist_html', process.env.OUT_FILE || 'my-web-app-standalone.html');
+          fs.writeFileSync(outPath, html, 'utf8');
+          console.log('Generated standalone HTML:', outPath, Buffer.byteLength(html), 'bytes');
+          BUNDLE_EOF
+
+      - name: 6. Upload Standalone HTML Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: standalone-html-${{ env.APP_SLUG }}
+          path: dist_html/*-standalone.html
+          retention-days: 14
